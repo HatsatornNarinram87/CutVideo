@@ -2,12 +2,13 @@ from moviepy import ImageClip, AudioFileClip, CompositeVideoClip
 from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 import pysrt
+import re
 
 BASE = "C:/Users/Tawan/Desktop/Code/n8n/TTS"
 FONT_PATH = "C:/Windows/Fonts/arial.ttf"
 
-audio  = AudioFileClip(f"{BASE}/output.mp3")
-bg_img = Image.open("background.png").convert("RGB")
+audio   = AudioFileClip(f"{BASE}/output.mp3")
+bg_img  = Image.open("background.png").convert("RGB")
 bg_clip = ImageClip(np.array(bg_img), duration=audio.duration).with_audio(audio)
 VIDEO_W, VIDEO_H = bg_clip.size
 
@@ -35,25 +36,41 @@ def draw_outlined_text(draw, pos, text, font, fill_color):
         draw.text((x+dx, y+dy), text, font=font, fill=(0,0,0,255))
     draw.text((x, y), text, font=font, fill=fill_color)
 
-def make_subtitle_clip(full_text, highlight_word, start, duration):
+def find_word_index(full_text, word, search_from=0):
+    """หาคำโดย match whole-word เท่านั้น ป้องกัน 'so' ใน 'something'"""
+    text_lower = full_text.lower()
+    word_lower = word.lower()
+    pos = search_from
+    while pos < len(text_lower):
+        idx = text_lower.find(word_lower, pos)
+        if idx == -1:
+            return -1
+        # เช็คว่าเป็นคำเต็ม (ไม่มีตัวอักษรติดกัน)
+        before_ok = (idx == 0 or not text_lower[idx-1].isalpha())
+        after_ok  = (idx + len(word) >= len(text_lower) or not text_lower[idx + len(word)].isalpha())
+        if before_ok and after_ok:
+            return idx
+        pos = idx + 1
+    return -1
+
+def make_subtitle_clip(full_text, highlight_word, highlight_idx, start, duration):
     img  = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    idx = full_text.find(highlight_word) if highlight_word else -1
-
-    if idx == -1:
+    if highlight_idx == -1 or not highlight_word:
+        # แสดงปกติไม่ highlight
         total_w = text_width(full_text, font_normal)
         x = (VIDEO_W - total_w) // 2
         draw_outlined_text(draw, (x, 50), full_text, font_normal, (255,255,255,255))
     else:
-        before  = full_text[:idx]
-        current = full_text[idx: idx + len(highlight_word)]
-        after   = full_text[idx + len(highlight_word):]
+        before  = full_text[:highlight_idx]
+        current = full_text[highlight_idx: highlight_idx + len(highlight_word)]
+        after   = full_text[highlight_idx + len(highlight_word):]
 
         total_w = (
-            (text_width(before,  font_normal)   if before  else 0) +
+            (text_width(before,  font_normal)    if before  else 0) +
             text_width(current,  font_highlight) +
-            (text_width(after,   font_normal)   if after   else 0)
+            (text_width(after,   font_normal)    if after   else 0)
         )
         x = (VIDEO_W - total_w) // 2
 
@@ -71,15 +88,8 @@ def make_subtitle_clip(full_text, highlight_word, start, duration):
     rgb_arr  = np.array(Image.merge("RGB", (r, g, b)))
     mask_arr = np.array(a).astype(float) / 255.0
 
-    clip = (
-        ImageClip(rgb_arr, duration=duration)
-        .with_start(start)
-        .with_position((0, 0))
-    )
-    mask = (
-        ImageClip(mask_arr, is_mask=True, duration=duration)
-        .with_start(start)
-    )
+    clip = ImageClip(rgb_arr, duration=duration).with_start(start).with_position((0, 0))
+    mask = ImageClip(mask_arr, is_mask=True, duration=duration).with_start(start)
     return clip.with_mask(mask)
 
 subtitle_clips = []
@@ -89,16 +99,19 @@ for sub in subs:
     sub_end   = time_to_sec(sub.end)
     full_text = sub.text.strip()
 
+    # filter เฉพาะ word ที่ start อยู่ในช่วง subtitle นี้จริงๆ
     words_in_sub = [
         w for w in word_times
-        if w["start"] >= sub_start - 0.05 and w["end"] <= sub_end + 0.05
+        if sub_start - 0.01 <= w["start"] < sub_end
     ]
 
     if not words_in_sub:
         subtitle_clips.append(
-            make_subtitle_clip(full_text, None, sub_start, sub_end - sub_start)
+            make_subtitle_clip(full_text, None, -1, sub_start, sub_end - sub_start)
         )
         continue
+
+    search_from = 0  # ติดตาม position ล่าสุดใน full_text เพื่อหา word ถัดไปถูกต้อง
 
     for i, word_info in enumerate(words_in_sub):
         w_start    = word_info["start"]
@@ -108,8 +121,13 @@ for sub in subs:
         if w_duration <= 0:
             continue
 
+        # หา index ของคำ โดยเริ่มหาจาก position ต่อจากคำก่อนหน้า
+        idx = find_word_index(full_text, word_info["word"], search_from)
+        if idx != -1:
+            search_from = idx + len(word_info["word"])  # เลื่อน pointer ไปข้างหน้า
+
         subtitle_clips.append(
-            make_subtitle_clip(full_text, word_info["word"], w_start, w_duration)
+            make_subtitle_clip(full_text, word_info["word"], idx, w_start, w_duration)
         )
 
 final = CompositeVideoClip([bg_clip, *subtitle_clips], size=(VIDEO_W, VIDEO_H))
