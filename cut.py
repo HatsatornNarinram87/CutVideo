@@ -1,0 +1,116 @@
+from moviepy import ImageClip, AudioFileClip, CompositeVideoClip
+from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+import pysrt
+
+BASE = "C:/Users/Tawan/Desktop/Code/n8n/TTS"
+FONT_PATH = "C:/Windows/Fonts/arial.ttf"
+
+audio  = AudioFileClip(f"{BASE}/output.mp3")
+bg_img = Image.open("background.png").convert("RGB")
+bg_clip = ImageClip(np.array(bg_img), duration=audio.duration).with_audio(audio)
+VIDEO_W, VIDEO_H = bg_clip.size
+
+subs      = pysrt.open(f"{BASE}/output.srt")
+word_subs = pysrt.open(f"{BASE}/output_word.srt")
+
+def time_to_sec(t):
+    return t.hours * 3600 + t.minutes * 60 + t.seconds + t.milliseconds / 1000
+
+word_times = [
+    {"word": w.text.strip(), "start": time_to_sec(w.start), "end": time_to_sec(w.end)}
+    for w in word_subs
+]
+
+font_normal    = ImageFont.truetype(FONT_PATH, 50)
+font_highlight = ImageFont.truetype(FONT_PATH, 54)
+
+def text_width(text, font):
+    bbox = font.getbbox(text)
+    return bbox[2] - bbox[0]
+
+def draw_outlined_text(draw, pos, text, font, fill_color):
+    x, y = pos
+    for dx, dy in [(-2,0),(2,0),(0,-2),(0,2)]:
+        draw.text((x+dx, y+dy), text, font=font, fill=(0,0,0,255))
+    draw.text((x, y), text, font=font, fill=fill_color)
+
+def make_subtitle_clip(full_text, highlight_word, start, duration):
+    img  = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    idx = full_text.find(highlight_word) if highlight_word else -1
+
+    if idx == -1:
+        total_w = text_width(full_text, font_normal)
+        x = (VIDEO_W - total_w) // 2
+        draw_outlined_text(draw, (x, 50), full_text, font_normal, (255,255,255,255))
+    else:
+        before  = full_text[:idx]
+        current = full_text[idx: idx + len(highlight_word)]
+        after   = full_text[idx + len(highlight_word):]
+
+        total_w = (
+            (text_width(before,  font_normal)   if before  else 0) +
+            text_width(current,  font_highlight) +
+            (text_width(after,   font_normal)   if after   else 0)
+        )
+        x = (VIDEO_W - total_w) // 2
+
+        if before:
+            draw_outlined_text(draw, (x, 50), before, font_normal, (255,255,255,255))
+            x += text_width(before, font_normal)
+
+        draw_outlined_text(draw, (x, 48), current, font_highlight, (255,255,0,255))
+        x += text_width(current, font_highlight)
+
+        if after:
+            draw_outlined_text(draw, (x, 50), after, font_normal, (255,255,255,255))
+
+    r, g, b, a = img.split()
+    rgb_arr  = np.array(Image.merge("RGB", (r, g, b)))
+    mask_arr = np.array(a).astype(float) / 255.0
+
+    clip = (
+        ImageClip(rgb_arr, duration=duration)
+        .with_start(start)
+        .with_position((0, 0))
+    )
+    mask = (
+        ImageClip(mask_arr, is_mask=True, duration=duration)
+        .with_start(start)
+    )
+    return clip.with_mask(mask)
+
+subtitle_clips = []
+
+for sub in subs:
+    sub_start = time_to_sec(sub.start)
+    sub_end   = time_to_sec(sub.end)
+    full_text = sub.text.strip()
+
+    words_in_sub = [
+        w for w in word_times
+        if w["start"] >= sub_start - 0.05 and w["end"] <= sub_end + 0.05
+    ]
+
+    if not words_in_sub:
+        subtitle_clips.append(
+            make_subtitle_clip(full_text, None, sub_start, sub_end - sub_start)
+        )
+        continue
+
+    for i, word_info in enumerate(words_in_sub):
+        w_start    = word_info["start"]
+        w_end      = words_in_sub[i+1]["start"] if i < len(words_in_sub)-1 else sub_end
+        w_duration = w_end - w_start
+
+        if w_duration <= 0:
+            continue
+
+        subtitle_clips.append(
+            make_subtitle_clip(full_text, word_info["word"], w_start, w_duration)
+        )
+
+final = CompositeVideoClip([bg_clip, *subtitle_clips], size=(VIDEO_W, VIDEO_H))
+final.write_videofile("video.mp4", fps=24, codec="libx264", bitrate="8000k")
